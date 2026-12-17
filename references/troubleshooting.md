@@ -45,6 +45,30 @@ gh api /rate_limit
 gh auth login
 ```
 
+## "Not posted" from review.py
+
+Exit code 2 means the human-touch gate refused. The message says why:
+
+| Message | Fix |
+|---------|-----|
+| `human.md is exactly what the AI drafted` | Edit `pr/human.md`, or write `pr/notes.md` and draft from it, or pass `--as-is` deliberately |
+| `notes.md changed after human.md was drafted` | Redraft from notes, or edit `pr/human.md` directly |
+| `still contains 'TODO(human)'` | Fill in or delete the skeleton placeholders |
+| `No .review_state.json` | Run `generate_review_files.py` first, or pass the right directory |
+| `Unknown PR owner/repo/number` | Re-run the generator with `--metadata <dir>/metadata.json` |
+| `already posted` | Pass `--repost` if you really want to post it again |
+
+## "Can't approve your own pull request"
+
+GitHub doesn't let you approve or request changes on your own PR. Use
+`review.py comment` instead.
+
+## review.py open does nothing visible
+
+No GUI editor was found. Set `HUMAN_PR_REVIEW_EDITOR` (e.g. `code`, `cursor`,
+`idea`) or pass `--editor`. Terminal editors are never auto-picked because
+they'd hang inside an agent.
+
 ## Common Error Patterns
 
 | Error | Cause | Solution |

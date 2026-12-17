@@ -9,8 +9,8 @@
   "plugins": [
     {
       "name": "human-pr-reviewer",
-      "description": "Drafts GitHub PR reviews while requiring a human /show step before posting.",
-      "version": "2.0.0",
+      "description": "Drafts GitHub PR reviews and refuses to post until a human has edited them.",
+      "version": "3.0.0",
       "source": ".",
       "category": "productivity"
     }

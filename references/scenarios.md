@@ -13,8 +13,8 @@ Detailed workflows for specific review use cases.
 4. Apply critical criteria (security, bugs, tests)
 5. Create findings JSON with analysis
 6. Run `generate_review_files.py` to create review files
-7. Direct user to review `pr/review.md` and `pr/human.md`
-8. Remind user to use `/show` to edit, then `/send` or `/send-decline`
+7. Run `review.py open <dir>` so the user can edit `pr/human.md` or write `pr/notes.md`
+8. Wait for the user to say approve, request changes, or comment, then run the matching `review.py` command
 
 ## Scenario 2: Thorough Review with Inline Comments
 
@@ -28,11 +28,11 @@ Detailed workflows for specific review use cases.
 5. Create findings JSON with `inline_comments` array
 6. Run `generate_review_files.py` to create all files
 7. Direct user to:
+   - Run `review.py open <dir>` to open the files
    - Review `pr/review.md` for detailed analysis
-   - Edit `pr/human.md` if needed
+   - Edit `pr/human.md`, or write `pr/notes.md` and say "draft from my notes"
    - Check `pr/inline.md` for proposed comments
-   - Use `/show` to open in VS Code
-   - Use `/send` or `/send-decline` when ready
+   - Say approve, request changes, or comment when ready
    - Optionally post inline comments from `pr/inline.md`
 
 ## Scenario 3: Security-Focused Review
@@ -69,3 +69,17 @@ Detailed workflows for specific review use cases.
 3. Focus on architecture and design first
 4. Document structural concerns before line-level issues
 5. Prioritize security and correctness over style
+
+## Scenario 6: Hand-Written Review
+
+**Trigger**: User wants to write the review themselves with no AI draft.
+
+**Workflow**:
+1. Run `fetch_pr_data.py` to collect data
+2. Run `generate_review_files.py <dir>` **without** `--findings`
+3. Run `review.py open <dir>`. `pr/human.md` is a skeleton with
+   `TODO(human)` placeholders
+4. The user writes it. Posting refuses while placeholders remain
+5. Optionally, the user writes `pr/notes.md` and asks you to draft from it
+   (see SKILL.md, Drafting from notes). No `review.md` findings exist, so
+   `[expand]` tags can only draw on the diff you read yourself
