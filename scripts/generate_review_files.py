@@ -2,16 +2,21 @@
 """
 Generate structured review files from PR analysis.
 
-Creates three review files:
+Creates:
 - pr/review.md: Detailed review for internal use
 - pr/human.md: Short, clean review for posting (no emojis, em-dashes, line numbers)
 - pr/inline.md: List of inline comments with code snippets
+- pr/notes.md: Your own notes outline (created once, never overwritten)
+- .review_state.json: State read by review.py to enforce the human-touch gate
+
+Without --findings, pr/human.md is a blank skeleton for writing by hand.
 
 Usage:
-    python generate_review_files.py <pr_review_dir> --findings <findings_json>
+    python generate_review_files.py <pr_review_dir> [--findings <findings_json>]
 
-Example:
+Examples:
     python generate_review_files.py /tmp/PRs/myrepo/123 --findings findings.json
+    python generate_review_files.py /tmp/PRs/myrepo/123   # hand-written review
 """
 
 import argparse
@@ -20,6 +25,11 @@ import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from review import (  # noqa: E402
+    STATE_FILE, now_iso, resolve_repo, save_state, sha256_file,
+)
 
 
 def create_pr_directory(pr_review_dir: Path) -> Path:
@@ -333,97 +343,92 @@ def generate_inline_comments_file(findings: Dict[str, Any]) -> str:
     return content
 
 
-def generate_claude_commands(pr_review_dir: Path, metadata: Dict[str, Any]):
-    """Generate .claude directory with custom slash commands."""
+NOTES_TEMPLATE = """# My notes - PR #{number}: {title}
 
-    claude_dir = pr_review_dir / ".claude" / "commands"
-    claude_dir.mkdir(parents=True, exist_ok=True)
+<!--
+This file is yours. The AI never overwrites it.
 
-    owner = metadata.get('owner', 'owner')
-    repo = metadata.get('repo', 'repo')
-    pr_number = metadata.get('number', '123')
+Write rough bullets in your own words, then either:
+  * write pr/human.md yourself, using these as a guide, or
+  * ask the agent to "draft from my notes". It will turn each bullet into
+    prose in pr/human.md, keep your points and order, and add nothing else.
 
-    gate_refusal = (
-        "This review has not been opened in your IDE. Run /show first, "
-        "read pr/review.md and pr/human.md, edit anything that doesn't sound "
-        "like you, then come back. The byline on this review is going to say "
-        "it's from you - make sure it actually is."
-    )
+Tag a bullet with [expand] to let the agent flesh it out using its own
+findings in pr/review.md, e.g.
+  - [expand] retry logic in the auth client looks wrong
+Untagged bullets are kept as close to your wording as possible.
 
-    # /send command - approve and post human.md (gated on /show sentinel)
-    send_cmd = f"""Post the human-friendly review and approve the PR.
+Empty sections are skipped. Delete any you don't need.
+-->
 
-This command is gated: it will refuse to run unless the reviewer has opened the
-review in their IDE via /show. The point is to make sure a human actually looked
-at the review before it gets posted under their name.
+## Verdict
+<!-- approve / request changes / comment, and why in one line -->
+-
 
-Steps:
-1. Check that `.human_reviewed` exists in the current directory.
-   - If it does NOT exist, STOP. Tell the user verbatim:
-     "{gate_refusal}"
-     Do not proceed to any of the steps below.
-2. Read the file `pr/human.md` in the current directory.
-3. Post the review content as a PR comment using:
-   `gh pr comment {pr_number} --repo {owner}/{repo} --body-file pr/human.md`
-4. Approve the PR using:
-   `gh pr review {pr_number} --repo {owner}/{repo} --approve`
-5. Confirm to the user that the review was posted and PR was approved.
+## Concerns
+-
+
+## Questions
+-
+
+## Nits
+-
+
+## Praise
+-
 """
 
-    with open(claude_dir / "send.md", 'w') as f:
-        f.write(send_cmd)
 
-    # /send-decline command - request changes and post human.md (gated on /show sentinel)
-    send_decline_cmd = f"""Post the human-friendly review and request changes on the PR.
+HUMAN_SKELETON = """## Summary
 
-This command is gated: it will refuse to run unless the reviewer has opened the
-review in their IDE via /show. The point is to make sure a human actually looked
-at the review before it gets posted under their name.
+TODO(human): one paragraph on what this PR does and your overall take.
 
-Steps:
-1. Check that `.human_reviewed` exists in the current directory.
-   - If it does NOT exist, STOP. Tell the user verbatim:
-     "{gate_refusal}"
-     Do not proceed to any of the steps below.
-2. Read the file `pr/human.md` in the current directory.
-3. Post the review content as a PR comment using:
-   `gh pr comment {pr_number} --repo {owner}/{repo} --body-file pr/human.md`
-4. Request changes on the PR using:
-   `gh pr review {pr_number} --repo {owner}/{repo} --request-changes`
-5. Confirm to the user that the review was posted and changes were requested.
+## [blocking] Issues
+
+TODO(human): only real blockers. Delete this section if there are none.
+
+## [important] Notes
+
+TODO(human): should be addressed, open to discussion. Delete if none.
+
+## [nit] / [suggestion]
+
+TODO(human): optional polish. Delete if none.
+
+## [praise]
+
+TODO(human): at least one thing worth calling out, if there is one.
 """
 
-    with open(claude_dir / "send-decline.md", 'w') as f:
-        f.write(send_decline_cmd)
 
-    # /show command - open in VS Code AND write the .human_reviewed sentinel
-    show_cmd = """Open the PR review directory in your IDE for human review.
+def write_notes_template(pr_dir: Path, metadata: Dict[str, Any]) -> bool:
+    """Create pr/notes.md if it doesn't exist. Never overwrites."""
+    notes_file = pr_dir / "notes.md"
+    if notes_file.exists():
+        return False
+    notes_file.write_text(NOTES_TEMPLATE.format(
+        number=metadata.get('number', '?'),
+        title=metadata.get('title', 'untitled'),
+    ))
+    return True
 
-This step is mandatory. /send and /send-decline are gated on the
-`.human_reviewed` sentinel that this command writes - they will refuse to post
-anything until you have run /show.
 
-Steps:
-1. Run `code .` to open the current directory in VS Code (or whichever editor
-   the user prefers - the goal is that a human actually looks at the review).
-2. Write a sentinel file `.human_reviewed` in the current directory containing:
-   - The line `Reviewed by human at <ISO 8601 timestamp>` using the current time.
-   - The line `Files opened: pr/review.md, pr/human.md, pr/inline.md`.
-3. Tell the user:
-   - The review files are now open: pr/review.md, pr/human.md, pr/inline.md.
-   - They should read pr/human.md (this is what gets posted) and edit anything
-     that doesn't sound like them.
-   - When they are satisfied that the review represents their own judgement,
-     they can run /send (approve) or /send-decline (request changes).
-"""
-
-    with open(claude_dir / "show.md", 'w') as f:
-        f.write(show_cmd)
-
-    print(f"✅ Created slash commands in {claude_dir}")
-    print("   - /show (MANDATORY - open in IDE, writes .human_reviewed sentinel)")
-    print("   - /send (approve and post; refuses without sentinel)")
-    print("   - /send-decline (request changes and post; refuses without sentinel)")
+def load_metadata(pr_review_dir: Path, metadata_arg: str, findings: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge metadata from --metadata, <dir>/metadata.json, and findings."""
+    metadata: Dict[str, Any] = {}
+    for candidate in (metadata_arg, str(pr_review_dir / "metadata.json")):
+        if candidate and os.path.exists(candidate):
+            with open(candidate, 'r') as f:
+                metadata = json.load(f)
+            break
+    for key, value in (findings.get('metadata') or {}).items():
+        metadata.setdefault(key, value)
+    # gh's metadata.json nests the author; flatten it for the templates.
+    if isinstance(metadata.get('author'), dict):
+        metadata['author'] = metadata['author'].get('login', 'N/A')
+    metadata.setdefault('head_branch', metadata.get('headRefName', 'N/A'))
+    metadata.setdefault('base_branch', metadata.get('baseRefName', 'N/A'))
+    return metadata
 
 
 def main():
@@ -433,90 +438,109 @@ def main():
         epilog=__doc__
     )
     parser.add_argument('pr_review_dir', help='PR review directory path')
-    parser.add_argument('--findings', required=True, help='JSON file with review findings')
-    parser.add_argument('--metadata', help='JSON file with PR metadata (optional)')
+    parser.add_argument('--findings', help='JSON file with review findings. '
+                        'Omit to get a blank skeleton you write entirely by hand.')
+    parser.add_argument('--metadata', help='JSON file with PR metadata '
+                        '(default: <pr_review_dir>/metadata.json from fetch_pr_data.py)')
+    parser.add_argument('--force', action='store_true',
+                        help='Overwrite pr/human.md even if you have edited it')
 
     args = parser.parse_args()
 
     try:
-        # Load findings
-        findings = load_findings(args.findings)
+        pr_review_dir = Path(args.pr_review_dir).expanduser().resolve()
+        findings = load_findings(args.findings) if args.findings else {}
+        metadata = load_metadata(pr_review_dir, args.metadata, findings)
+        repo_info = resolve_repo(metadata)
+        metadata.setdefault('repository', f"{repo_info['owner']}/{repo_info['repo']}")
+        if repo_info['number'] is not None:
+            metadata.setdefault('number', repo_info['number'])
 
-        # Load metadata if provided
-        metadata = {}
-        if args.metadata and os.path.exists(args.metadata):
-            with open(args.metadata, 'r') as f:
-                metadata = json.load(f)
-
-        # Extract metadata from findings if not provided
-        if not metadata:
-            metadata = findings.get('metadata', {})
-
-        # Create pr directory
-        pr_review_dir = Path(args.pr_review_dir)
         pr_dir = create_pr_directory(pr_review_dir)
+        human_file = pr_dir / "human.md"
+
+        # Don't clobber a human.md the reviewer has already edited.
+        state_path = pr_review_dir / STATE_FILE
+        if human_file.exists() and state_path.exists() and not args.force:
+            with open(state_path) as f:
+                old_state = json.load(f)
+            if sha256_file(human_file) != old_state.get('baseline', {}).get('human_sha256'):
+                raise RuntimeError(
+                    "pr/human.md has edits that aren't from the generator. "
+                    "Re-run with --force to overwrite them."
+                )
 
         print(f"📝 Generating review files in {pr_dir}...")
 
-        # Generate detailed review
-        detailed_review = generate_detailed_review(findings, metadata)
-        review_file = pr_dir / "review.md"
-        with open(review_file, 'w') as f:
-            f.write(detailed_review)
-        print(f"✅ Created detailed review: {review_file}")
+        if findings:
+            review_text = generate_detailed_review(findings, metadata)
+            human_text = generate_human_review(findings, metadata)
+            source = "generated"
+        else:
+            review_text = ("# Pull Request Review\n\nNo AI analysis was run for this PR. "
+                           "This review is written entirely by hand.\n")
+            human_text = HUMAN_SKELETON
+            source = "skeleton"
 
-        # Generate human-friendly review
-        human_review = generate_human_review(findings, metadata)
-        human_file = pr_dir / "human.md"
-        with open(human_file, 'w') as f:
-            f.write(human_review)
-        print(f"✅ Created human review: {human_file}")
+        (pr_dir / "review.md").write_text(review_text)
+        print(f"✅ Created detailed review: {pr_dir / 'review.md'}")
 
-        # Generate inline comments file
-        inline_comments = generate_inline_comments_file(findings)
-        inline_file = pr_dir / "inline.md"
-        with open(inline_file, 'w') as f:
-            f.write(inline_comments)
-        print(f"✅ Created inline comments: {inline_file}")
+        human_file.write_text(human_text)
+        print(f"✅ Created human review ({source}): {human_file}")
 
-        # Generate Claude slash commands
-        generate_claude_commands(pr_review_dir, metadata)
+        (pr_dir / "inline.md").write_text(generate_inline_comments_file(findings))
+        print(f"✅ Created inline comments: {pr_dir / 'inline.md'}")
 
-        # Create summary file
+        if write_notes_template(pr_dir, metadata):
+            print(f"✅ Created your notes outline: {pr_dir / 'notes.md'}")
+        else:
+            print(f"↩️  Kept your existing notes: {pr_dir / 'notes.md'}")
+
+        state = {
+            "owner": repo_info['owner'],
+            "repo": repo_info['repo'],
+            "number": metadata.get('number'),
+            "url": repo_info['url'],
+            "title": metadata.get('title'),
+            "generated_at": now_iso(),
+            "baseline": {
+                "source": source,
+                "human_sha256": sha256_file(human_file),
+                "at": now_iso(),
+            },
+        }
+        if state_path.exists():
+            with open(state_path) as f:
+                previous = json.load(f)
+            state["posted"] = previous.get("posted", [])
+        save_state(pr_review_dir, state)
+
+        review_cmd = f"python {Path(__file__).parent / 'review.py'}"
         summary = f"""PR Review Files Generated
 ========================
 
 Directory: {pr_review_dir}
 
-Files created:
-- pr/review.md      - Detailed analysis for your review
-- pr/human.md       - Clean version for posting (no emojis, no line numbers)
-- pr/inline.md      - Proposed inline comments with code snippets
+Files:
+- pr/human.md   - What gets posted under your name. {"AI draft - edit it." if findings else "Blank skeleton - write it."}
+- pr/notes.md   - Yours. Rough bullets the agent can expand into human.md.
+- pr/review.md  - The AI's full analysis, for reference.
+- pr/inline.md  - Proposed inline comments (optional).
 
-Slash commands (run in this order):
-1. /show           - MANDATORY: open the review in your IDE so a human (you)
-                     actually reads it. Writes a `.human_reviewed` sentinel.
-2. /send           - Post human.md and approve PR (refuses without sentinel)
-   /send-decline   - Post human.md and request changes (refuses without sentinel)
+Next steps (say these to your agent, or run them yourself):
+1. open             {review_cmd} open {pr_review_dir}
+2. Write it: edit pr/human.md directly, OR write bullets in pr/notes.md and
+   say "draft from my notes".
+3. Post one of:
+   approve          {review_cmd} approve {pr_review_dir}
+   request-changes  {review_cmd} request-changes {pr_review_dir}
+   comment          {review_cmd} comment {pr_review_dir}
 
-Why /show is mandatory:
-   If a human is named as the reviewer, they should actually look at the code.
-   /send and /send-decline will refuse to post anything until /show has been
-   run. This makes the human-in-the-loop step explicit instead of optional.
-
-Next steps:
-1. Run /show. Read pr/human.md - this is what will be posted under your name.
-   Edit anything that doesn't sound like you.
-2. When you're satisfied, run /send or /send-decline.
-
-IMPORTANT: Nothing will be posted until you run /show, then /send or
-/send-decline.
+Posting refuses until a human has touched the text: pr/human.md edited, or
+drafted from your pr/notes.md. Use --as-is to post the AI draft unedited on
+purpose. Nothing is posted until you choose one of the post commands.
 """
-
-        summary_file = pr_review_dir / "REVIEW_READY.txt"
-        with open(summary_file, 'w') as f:
-            f.write(summary)
-
+        (pr_review_dir / "REVIEW_READY.txt").write_text(summary)
         print(f"\n{summary}")
 
     except Exception as e:

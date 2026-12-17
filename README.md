@@ -4,8 +4,8 @@
 [![Claude Code](https://img.shields.io/badge/Claude-Code-5A67D8)](https://claude.ai/code)
 
 A more human take on PR review automation. Drafts the review for you, but
-refuses to post anything until you've actually opened it in your IDE and
-looked at it.
+refuses to post anything under your name until you've put your own words
+into it.
 
 ## Attribution
 
@@ -18,25 +18,30 @@ folded in.
 **My personal take**: PR review should have a human touch. If a person is
 named as the reviewer, they should actually look at the code. Otherwise it's
 just agents reviewing agents in an ouroboros, and at that point why is a
-person assigned at all? The mandatory `/show` step exists to make that
-explicit - you cannot post a review under your name until you've opened it
-in your IDE and looked at it.
+person assigned at all? So posting is gated: you can't post a review under
+your name until you've edited the draft or written your own notes for it.
 
 ## Overview
 
 This is a Claude Code skill that does the boring half of code review for you
 - fetching the PR diff, comments, commits and linked issues, and scaffolding
-the review files - while keeping the judgement step in human hands. The
-`/show` slash command is mandatory: it writes a `.human_reviewed` sentinel,
-and `/send` / `/send-decline` will refuse to post anything until that
-sentinel exists.
+the review files - while keeping the judgement step in human hands. Every
+action after drafting goes through one script, `scripts/review.py`, which
+refuses to post until a human has touched the text.
+
+There are no slash commands. You say "open it", "approve", "request changes"
+or "just comment" in plain words, and the agent runs the matching
+`review.py` command. You can also run it yourself in a terminal. This works
+the same in Claude Code, Codex, Cursor, Gemini CLI, or with no agent at all.
 
 ## Features
 
 - **Automated Data Collection** - Fetches PR metadata, diffs, comments, commits, and related issues via GitHub CLI
 - **Systematic Analysis** - Reviews against comprehensive criteria: security, testing, maintainability, performance
 - **Structured Review Files** - Generates detailed internal review, clean public review, and inline comment templates
-- **Mandatory `/show` Gate** - `/send` and `/send-decline` refuse to post until you've opened the review in your IDE. No more drive-by approvals.
+- **Human-Touch Gate** - `approve`, `request-changes` and `comment` refuse to post until you've edited the draft or written your own notes. No more drive-by approvals.
+- **Write It Your Way** - edit the AI draft, write rough bullets in `pr/notes.md` and have the agent expand them, or skip the AI draft and write from a blank skeleton
+- **Works in Any Harness** - plain-language actions backed by a normal script, not harness-specific slash commands
 - **Communication Patterns Built In** - Severity tags (`[blocking]`, `[important]`, `[nit]`, `[suggestion]`, `[learning]`, `[question]`, `[praise]`), question approach, and suggest-don't-command phrasing baked into the templates
 - **Inline Comments** - Adds specific feedback directly to code lines with posting commands
 - **Ticket Tracking** - Extracts and links JIRA/GitHub issue references
@@ -85,8 +90,8 @@ Minimal marketplace shape:
   "plugins": [
     {
       "name": "human-pr-reviewer",
-      "description": "Drafts GitHub PR reviews while requiring a human /show step before posting.",
-      "version": "2.0.0",
+      "description": "Drafts GitHub PR reviews and refuses to post until a human has edited them.",
+      "version": "3.0.0",
       "source": ".",
       "category": "productivity"
     }
@@ -173,19 +178,56 @@ Keep install metadata separate from skill instructions:
    python scripts/generate_review_files.py /tmp/PRs/<repo-name>/123 --findings findings.json
    ```
 
-4. **MANDATORY: open the review in your IDE**:
+4. **Open the review**:
    ```bash
-   /show  # Opens review directory in VS Code, writes .human_reviewed sentinel
+   python scripts/review.py open /tmp/PRs/<repo-name>/123
    ```
-   Read `pr/human.md` - that's what gets posted under your name. Edit anything
-   that doesn't sound like you.
+   Then write it, one of three ways:
+   - **Edit `pr/human.md`** - that's what gets posted under your name.
+   - **Write bullets in `pr/notes.md`** and tell the agent "draft from my
+     notes". It expands them into `pr/human.md`, keeping your points and
+     adding nothing else. Tag a bullet `[expand]` to let it fill in detail
+     from its own analysis.
+   - **Write from scratch** - run step 3 without `--findings` and you get a
+     blank skeleton instead of an AI draft.
 
-5. **Approve and post** (refuses to run unless step 4 was done):
+5. **Post** (refuses unless step 4 changed something):
    ```bash
-   /send          # Approve PR and post review
-   # or
-   /send-decline  # Request changes and post review
+   python scripts/review.py approve         /tmp/PRs/<repo-name>/123
+   python scripts/review.py request-changes /tmp/PRs/<repo-name>/123
+   python scripts/review.py comment         /tmp/PRs/<repo-name>/123
    ```
+   Add `--dry-run` to see the `gh` command without posting. Add `--as-is` to
+   deliberately post the AI draft unedited.
+
+### Saying it to your agent
+
+You don't need to remember the commands. In any agent:
+
+| Say | Runs |
+|---|---|
+| "open it" | `review.py open` |
+| "draft from my notes" | agent writes `human.md` from `notes.md`, then `review.py record-draft` |
+| "is it ready?" | `review.py status` |
+| "approve" / "LGTM" | `review.py approve` |
+| "request changes" / "needs changes" | `review.py request-changes` |
+| "just comment" | `review.py comment` |
+
+The agent always asks which verdict you want if you only say "post it".
+
+### How the gate works
+
+`generate_review_files.py` stores a hash of the AI draft in
+`.review_state.json`. Posting is allowed only if:
+
+- `pr/human.md` differs from the last AI-written version, **or**
+- `pr/human.md` was drafted from your `pr/notes.md` and the notes haven't
+  changed since, **or**
+- you pass `--as-is`.
+
+It also refuses while `TODO(human)` placeholders remain, and won't post the
+same text twice without `--repost`. This guards against accidents, not
+against someone set on bypassing it.
 
 ## Workflow
 
@@ -198,31 +240,29 @@ Keep install metadata separate from skill instructions:
                               ↓
 ┌─────────────────────────────────────────────────────────────────┐
 │ 2. Analyze PR                                                   │
-│    → Read SUMMARY.txt, diff.patch, metadata.json               │
-│    → Apply review criteria (security, testing, etc.)           │
-│    → Create findings JSON with your analysis                   │
+│    → Read SUMMARY.txt, diff.patch, metadata.json                │
+│    → Apply review criteria (security, testing, etc.)            │
+│    → Create findings JSON with your analysis                    │
 └─────────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────────┐
 │ 3. Generate Review Files                                        │
 │    python scripts/generate_review_files.py <dir> --findings ... │
-│    → Creates review.md, human.md, inline.md                    │
-│    → Generates /show, /send, /send-decline commands            │
+│    → human.md (AI draft), notes.md (yours), review.md, inline.md│
+│    → .review_state.json records the draft's hash                │
 └─────────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ 4. MANDATORY: Human Review (/show)                              │
-│    /show → Opens in VS Code, writes .human_reviewed sentinel    │
-│    → Read pr/human.md (this gets posted under your name)        │
-│    → Edit anything that doesn't sound like you                  │
-│    → Review pr/inline.md for proposed comments                  │
+│ 4. MANDATORY: You write it                                      │
+│    review.py open → files open in your editor                   │
+│    → Edit human.md, or write notes.md + "draft from my notes"   │
 └─────────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│ 5. Approve & Post (gated on the sentinel)                       │
-│    /send (approve) or /send-decline (request changes)           │
-│    → Refuses to run unless .human_reviewed exists               │
-│    → Posts pr/human.md as review comment                        │
+│ 5. Post (gated on step 4)                                       │
+│    review.py approve | request-changes | comment                │
+│    → Refuses if human.md is still the untouched AI draft        │
+│    → One gh pr review call with human.md as the body            │
 │    → Optionally post inline comments from pr/inline.md          │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -299,16 +339,35 @@ Options:
 Generates structured review documents from analysis findings.
 
 ```bash
-python scripts/generate_review_files.py <pr_review_dir> --findings <findings_json> [--metadata <metadata_json>]
+python scripts/generate_review_files.py <pr_review_dir> [--findings <findings_json>] [--metadata <metadata_json>] [--force]
 ```
 
 **Creates**:
+- `pr/human.md` - Clean review for posting (no emojis, em-dashes, line numbers). AI draft, or a blank skeleton without `--findings`
+- `pr/notes.md` - Your notes outline. Created once, never overwritten
 - `pr/review.md` - Detailed internal review with emojis and line numbers
-- `pr/human.md` - Clean review for posting (no emojis, em-dashes, line numbers)
 - `pr/inline.md` - Proposed inline comments with posting commands
-- `.claude/commands/send.md` - Slash command to approve and post
-- `.claude/commands/send-decline.md` - Slash command to request changes
-- `.claude/commands/show.md` - Slash command to open in VS Code
+- `.review_state.json` - PR coordinates and draft hash for the gate
+
+Picks up `<pr_review_dir>/metadata.json` automatically. Refuses to overwrite
+a `human.md` you've edited unless you pass `--force`.
+
+### `review.py`
+
+Opens, checks, and posts the review. The same commands the agent runs.
+
+```bash
+python scripts/review.py open            <dir> [--editor CMD] [--print-only]
+python scripts/review.py status          <dir>
+python scripts/review.py record-draft    <dir>   # agent runs this after drafting from notes
+python scripts/review.py approve         <dir> [--dry-run] [--as-is] [--repost]
+python scripts/review.py request-changes <dir> [--dry-run] [--as-is] [--repost]   # alias: needs-changes
+python scripts/review.py comment         <dir> [--dry-run] [--as-is] [--repost]
+```
+
+`open` uses `$HUMAN_PR_REVIEW_EDITOR`, else the first of `code`, `cursor`,
+`zed`, `subl` on your PATH, else prints the file paths. Exit code 2 means the
+gate refused.
 
 **Example findings JSON**:
 ```json
@@ -399,8 +458,8 @@ Claude Code:
 4. Applies security, functionality, and testing criteria
 5. Creates findings JSON with analysis
 6. Runs generate_review_files.py to create review files
-7. Tells you to review pr/review.md and pr/human.md
-8. Reminds you to use /show to edit, then /send or /send-decline
+7. Runs review.py open so you can edit pr/human.md or write pr/notes.md
+8. Waits for you to say approve, request changes, or comment
 ```
 
 ### Example 2: Comprehensive Review with Inline Comments
@@ -414,8 +473,8 @@ Claude Code:
 3. Identifies blockers, important issues, and nits
 4. Creates findings JSON with detailed inline_comments array
 5. Generates all review files (review.md, human.md, inline.md)
-6. Provides /show, /send, /send-decline commands
-7. You review, edit, approve, and optionally post inline comments
+6. Opens the files for you with review.py open
+7. You edit or write notes, pick a verdict, and optionally post inline comments
 ```
 
 ### Example 3: Security-Focused Review

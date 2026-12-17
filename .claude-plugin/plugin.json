@@ -1,7 +1,7 @@
 {
   "name": "human-pr-reviewer",
-  "version": "2.0.0",
-  "description": "Draft GitHub PR reviews while requiring a human /show step before posting.",
+  "version": "3.0.0",
+  "description": "Draft GitHub PR reviews and refuse to post until a human has edited them.",
   "author": {
     "name": "Peter Souter"
   },

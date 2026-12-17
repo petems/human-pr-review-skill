@@ -5,9 +5,9 @@ description: >
   "review this PR", "human pr review", "code review", "review pull request",
   "check this PR", or when a GitHub PR URL is provided. Fetches PR metadata,
   diff, comments, commits, and related issues using gh CLI, drafts a review
-  workspace, then enforces a mandatory /show step in your IDE before any
-  review can be posted under your name.
-version: 2.0.0
+  workspace, and refuses to post anything under your name until a human has
+  edited the review or written their own notes for it.
+version: 3.0.0
 category: code-review
 triggers:
   - review pr
@@ -45,9 +45,9 @@ folded in.
 **My personal take**: PR review should have a human touch. If a person is
 named as the reviewer, they should actually look at the code. Otherwise it's
 just agents reviewing agents in an ouroboros, and at that point why is a
-person assigned at all? The mandatory `/show` step exists to make that
-explicit - you cannot post a review under your name until you've opened it
-in your IDE and looked at it.
+person assigned at all? So the post step refuses to run until you've put
+your own words into the review - either by editing the draft, or by writing
+your own notes for the agent to expand.
 
 ## What this skill does
 
@@ -87,18 +87,50 @@ Activate this skill when:
 
 ## Review Process Workflow
 
-**IMPORTANT**: This skill uses a **gated approval process**. `/show` is
-mandatory: `/send` and `/send-decline` will refuse to post anything until
-the reviewer has opened the workspace in their IDE.
+**IMPORTANT**: This skill uses a **gated approval process**. Every review
+action goes through `scripts/review.py`, which refuses to post until a human
+has touched the text. There are no slash commands: they collide with harness
+built-ins and plugin namespaces, and they behave differently in every agent.
+Users ask in plain words; you run the matching script command.
 
 ### Overview
 
 1. **Fetch PR data** - Collect all information
-2. **Generate review files** - Create detailed, human, and inline comment files
-3. **MANDATORY `/show`** - Open the review in your IDE. Reads the files,
-   writes a `.human_reviewed` sentinel that the post commands check for.
-4. **Approve and post** - Use `/send` (approve) or `/send-decline` (request
-   changes). Both refuse without the sentinel.
+2. **Generate review files** - Draft `human.md`, plus `review.md`, `inline.md`
+   and an empty `notes.md` outline for the reviewer
+3. **Open** - `review.py open` puts the files in front of the reviewer
+4. **Human writes** - edits `human.md`, or writes `notes.md` bullets and asks
+   you to "draft from my notes"
+5. **Post** - `review.py approve`, `request-changes`, or `comment`. All three
+   refuse unless step 4 happened.
+
+### Action vocabulary
+
+Map what the user says to a `review.py` command. Always pass the review
+directory explicitly.
+
+| User says (examples) | Run |
+|---|---|
+| "open it", "show me", "let me look", `/show` | `python scripts/review.py open <dir>` |
+| "status", "is it ready?" | `python scripts/review.py status <dir>` |
+| "draft from my notes", "write it up from my notes" | see [Drafting from notes](#drafting-from-notes) |
+| "approve", "LGTM", "ship it", `/send` | `python scripts/review.py approve <dir>` |
+| "request changes", "needs changes", "needs updates", "decline", `/send-decline` | `python scripts/review.py request-changes <dir>` |
+| "just comment", "comment only", "no verdict" | `python scripts/review.py comment <dir>` |
+
+Rules:
+
+- **Never infer the verdict.** If the user says "post it" without saying
+  approve / request changes / comment, ask which one.
+- **Never pass `--as-is`** unless the user explicitly asks to post the AI
+  draft unedited in the current message.
+- **Never edit `pr/human.md` or `pr/notes.md` yourself**, except when drafting
+  from notes as described below. The gate compares hashes; editing
+  `human.md` on your own would fake the human's sign-off.
+- If the gate refuses, show the user the script's message verbatim. Do not
+  work around it.
+- `--dry-run` checks the gate and prints the `gh` command without posting.
+  Use it if the user wants to see what would happen.
 
 ### Step 1: Fetch PR Data
 
@@ -169,16 +201,23 @@ Read /tmp/PRs/<repo-name>/<PR-NUMBER>/diff.patch
 python scripts/generate_review_files.py <pr_review_dir> --findings <findings_json> [--metadata <metadata_json>]
 ```
 
-Creates three files in `pr_review_dir/pr/`:
+Creates in `pr_review_dir/`:
 
-1. **`pr/review.md`** - Detailed internal review with emojis and line numbers
-2. **`pr/human.md`** - Clean review for posting (no emojis, em-dashes, line numbers)
-3. **`pr/inline.md`** - Proposed inline comments with code snippets
+1. **`pr/human.md`** - Clean review for posting (no emojis, em-dashes, line numbers). This is the AI draft.
+2. **`pr/notes.md`** - The reviewer's own notes outline. Created once and never overwritten.
+3. **`pr/review.md`** - Detailed internal review with emojis and line numbers
+4. **`pr/inline.md`** - Proposed inline comments with code snippets
+5. **`.review_state.json`** - PR coordinates and the hash of the AI draft, used by the gate
 
-**Also creates slash commands** in `.claude/commands/`:
-- `/send` - Post human.md and approve PR
-- `/send-decline` - Post human.md and request changes
-- `/show` - Open review directory in VS Code
+`metadata.json` from `fetch_pr_data.py` is picked up automatically, so the
+owner, repo, and PR number come from the real PR.
+
+**Writing by hand from scratch**: if the user wants no AI draft at all, omit
+`--findings`. `human.md` becomes a skeleton with `TODO(human)` placeholders,
+and posting refuses while any placeholder remains.
+
+**Re-running** refuses to overwrite a `human.md` the reviewer has edited
+unless `--force` is passed. `notes.md` is never overwritten.
 
 **Findings JSON structure**:
 ```json
@@ -224,56 +263,76 @@ Creates three files in `pr_review_dir/pr/`:
 }
 ```
 
-### Step 4: Mandatory Human Review (`/show`)
+### Step 4: Open and Write (mandatory human step)
 
-**This step is required. `/send` and `/send-decline` will refuse to run
-until `/show` has been used.**
+Run `python scripts/review.py open <dir>`. It opens the files in a GUI editor
+(`$HUMAN_PR_REVIEW_EDITOR`, else the first of `code`, `cursor`, `zed`, `subl`
+found on PATH), or prints the paths if none is available. It never launches a
+terminal editor, because that would hang inside an agent.
 
-Run `/show`. It will:
+Then tell the user they have three ways to write the review:
 
-1. Open the review directory in VS Code (`code .`).
-2. Write a sentinel file `.human_reviewed` containing a timestamp.
+1. **By hand** - edit or rewrite `pr/human.md` directly.
+2. **From their notes** - write rough bullets in `pr/notes.md` and ask you to
+   "draft from my notes".
+3. **AI draft unedited** - only if they've read it and agree word for word,
+   using `--as-is` at post time.
 
-Then read and edit:
-
-- `pr/review.md` - Detailed analysis (internal use)
-- `pr/human.md` - **What gets posted on GitHub**. Edit anything that doesn't
-  sound like you. The byline will say it's from you - make sure it actually is.
-- `pr/inline.md` - Proposed inline comments. Trim, edit, or skip entirely.
-
-**NOTHING is posted until explicit approval in Step 5.**
+**NOTHING is posted until the user picks a post command in Step 5.**
 
 **Why is this mandatory?** See
 [`references/human_review_principles.md`](./references/human_review_principles.md).
 Short answer: if the review is going to carry your name, a human (you) should
-have eyeballed it. The sentinel is a low-friction guardrail against the
-ouroboros of agents-reviewing-agents.
+have put their judgement into it. The gate is a low-friction guardrail against
+the ouroboros of agents-reviewing-agents.
 
-### Step 5: Approve and Post
+#### Drafting from notes
 
-Post the review when ready. Both commands check for the `.human_reviewed`
-sentinel and abort with a clear message if it is missing.
+When the user asks you to draft from their notes:
 
-**Option A: Approve the PR**
+1. Read `pr/notes.md`, and `pr/review.md` for context.
+2. Rewrite `pr/human.md` from the notes:
+   - Keep every bullet the user wrote, in their order, as close to their
+     wording as reads naturally. Turn fragments into sentences; don't change
+     the meaning or soften or harden the tone.
+   - Bullets tagged `[expand]` may be filled in with detail from
+     `pr/review.md` (file, reason, suggested fix). Drop the tag.
+   - Add **nothing** the notes don't mention. Points from `review.md` the
+     user didn't include stay out.
+   - Skip empty sections. Map sections to severity tags (`[blocking]`,
+     `[important]`, `[question]`, `[nit]`, `[praise]`) using
+     `references/human_review_principles.md`. Treat Concerns as
+     `[important]` unless the user wrote "blocking".
+   - Follow the `human.md` rules: no emojis, no em dashes, no line numbers.
+3. Immediately run `python scripts/review.py record-draft <dir>`. This records
+   that `human.md` came from the user's notes, which satisfies the gate. Only
+   run `record-draft` right after drafting from notes - never otherwise.
+4. Show the user the draft and ask them to read it before posting. Remind
+   them that if they change `notes.md` again, they'll need to redraft or edit
+   `human.md` directly.
+
+### Step 5: Post
+
+Ask which verdict the user wants if they haven't said, then run one of:
+
+```bash
+python scripts/review.py approve <dir>
+python scripts/review.py request-changes <dir>   # alias: needs-changes
+python scripts/review.py comment <dir>
 ```
-/send
-```
-- Verifies `.human_reviewed` exists (refuses otherwise)
-- Posts `pr/human.md` as a PR comment
-- Approves the PR
-- Confirms action
 
-**Option B: Request Changes**
-```
-/send-decline
-```
-- Verifies `.human_reviewed` exists (refuses otherwise)
-- Posts `pr/human.md` as a PR comment
-- Requests changes on the PR
-- Confirms action
+Each one:
+- Refuses unless `human.md` was edited after the AI last wrote it, or was
+  drafted from the user's notes (and the notes haven't changed since), or
+  `--as-is` was passed
+- Refuses while `TODO(human)` placeholders remain
+- Posts `pr/human.md` as the review body with a single
+  `gh pr review --approve|--request-changes|--comment --body-file ...` call
+- Records what was posted and refuses to post the same text twice without
+  `--repost`
 
-**Posting inline comments** (optional, after /send or /send-decline):
-Review `pr/inline.md` and run the provided commands for specific code comments.
+**Posting inline comments** (optional, after posting): review `pr/inline.md`
+and run the provided commands for specific code comments.
 
 ### Step 6: Apply Review Criteria
 
@@ -330,20 +389,35 @@ Options:
 Generate structured review files from analysis findings.
 
 ```bash
-python scripts/generate_review_files.py <pr_review_dir> --findings <findings_json> [--metadata <metadata_json>]
+python scripts/generate_review_files.py <pr_review_dir> [--findings <findings_json>] [--metadata <metadata_json>] [--force]
 ```
 
 **Creates:**
 - `pr/review.md` - Detailed internal review
 - `pr/human.md` - Clean review for posting
 - `pr/inline.md` - Proposed inline comments with commands
-- `.claude/commands/show.md` - **Mandatory** slash command: opens the review
-  in your IDE and writes the `.human_reviewed` sentinel
-- `.claude/commands/send.md` - Slash command to approve and post (refuses
-  unless the sentinel is present)
-- `.claude/commands/send-decline.md` - Slash command to request changes
-  (refuses unless the sentinel is present)
+- `pr/notes.md` - The reviewer's notes outline (never overwritten)
+- `.review_state.json` - Gate state for `review.py`
 - `REVIEW_READY.txt` - Summary of next steps
+
+Omit `--findings` to get a blank `human.md` skeleton for a fully hand-written
+review.
+
+### `scripts/review.py`
+
+Every action after the review files exist. Works from any agent or a plain
+terminal.
+
+```bash
+python scripts/review.py open            <dir> [--editor CMD] [--print-only]
+python scripts/review.py status          <dir>
+python scripts/review.py record-draft    <dir>
+python scripts/review.py approve         <dir> [--dry-run] [--as-is] [--repost]
+python scripts/review.py request-changes <dir> [--dry-run] [--as-is] [--repost]
+python scripts/review.py comment         <dir> [--dry-run] [--as-is] [--repost]
+```
+
+Exit code 2 means the gate refused. The message says why and what to do.
 
 ### `scripts/add_inline_comment.py`
 
@@ -396,6 +470,11 @@ line context. Use `--no-fallback` to disable this and fail with an error.
 ```bash
 # Fetch PR data
 python scripts/fetch_pr_data.py https://github.com/owner/repo/pull/123
+
+# Open, check, post
+python scripts/review.py open /tmp/PRs/repo/123
+python scripts/review.py status /tmp/PRs/repo/123
+python scripts/review.py approve /tmp/PRs/repo/123 --dry-run
 
 # Add inline comment
 python scripts/add_inline_comment.py owner repo 123 latest "src/app.py" 42 "Comment"
